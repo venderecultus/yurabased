@@ -42,8 +42,23 @@ let selectedPublishingChannelId: string | undefined;
 type ChatSettings = { aggression: 0 | 30 | 60 | 100; profanity: boolean; stickers: boolean };
 const defaultChatSettings: ChatSettings = { aggression: 60, profanity: true, stickers: true };
 const cleanupCooldowns = new Map<string, number>();
-type SvitloFlow = { address: string; latitude?: number; longitude?: number; phase: 'address' | 'location' | 'confirm' | 'group' };
+type SvitloFlow = { address: string; latitude?: number; longitude?: number; phase: 'address' | 'confirm' | 'group' };
 const svitloFlows = new Map<string, SvitloFlow>();
+
+async function findSvitloAddress(address: string) {
+  const query = new URLSearchParams({ q: `${address}, Одеса, Україна`, format: 'jsonv2', limit: '1', countrycodes: 'ua', 'accept-language': 'uk' });
+  const response = await fetch(`https://nominatim.openstreetmap.org/search?${query}`, {
+    headers: { 'User-Agent': 'YuraTelegramBot/1.0 (address confirmation)' },
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!response.ok) throw new Error(`Сервис поиска адреса ответил HTTP ${response.status}.`);
+  const results = await response.json() as { lat?: string; lon?: string; display_name?: string }[];
+  const result = results[0];
+  if (!result?.lat || !result.lon) return null;
+  const latitude = Number(result.lat), longitude = Number(result.lon);
+  if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) return null;
+  return { latitude, longitude, displayName: result.display_name ?? address };
+}
 
 async function handleSvitlo(ctx: any, input: string) {
   if (ctx.chat.type !== 'private' || String(ctx.from.id) !== adminUserId) {
@@ -211,13 +226,14 @@ async function generatePublishingPost(channelId: string, destinationId: string, 
   }
 }
 
-bot.callbackQuery(/^svitlo:(confirm|cancel)$/u, async (ctx) => {
+bot.callbackQuery(/^svitlo:(confirm|cancel|retry)$/u, async (ctx) => {
   await ctx.answerCallbackQuery();
   if (String(ctx.from.id) !== adminUserId || ctx.chat?.type !== 'private') return;
   const key = String(ctx.from.id);
   const flow = svitloFlows.get(key);
   if (!flow || flow.phase !== 'confirm') { await ctx.reply('Сессия добавления истекла. Начни заново: /svitlo add'); return; }
   if (ctx.match[1] === 'cancel') { svitloFlows.delete(key); await ctx.reply('Отменил.'); return; }
+  if (ctx.match[1] === 'retry') { flow.phase = 'address'; flow.address = ''; flow.latitude = undefined; flow.longitude = undefined; await ctx.reply('Хорошо, напиши адрес ещё раз.'); return; }
   flow.phase = 'group';
   await ctx.reply('Подтверждено. Теперь введи группу ДТЕК для этого адреса (например, 1.2).');
 });
@@ -698,18 +714,22 @@ bot.on('message', async (ctx) => {
   const svitloFlow = svitloFlows.get(String(ctx.from.id));
   if (svitloFlow && ctx.chat.type === 'private' && String(ctx.from.id) === adminUserId) {
     if (svitloFlow.phase === 'address' && text?.trim()) {
-      svitloFlow.address = text.trim(); svitloFlow.phase = 'location';
-      await ctx.reply('Теперь отправь геолокацию этого адреса кнопкой Telegram.', { reply_markup: { keyboard: [[{ text: '📍 Отправить геолокацию', request_location: true }]], resize_keyboard: true, one_time_keyboard: true } });
+      svitloFlow.address = text.trim();
+      await ctx.reply('Ищу этот адрес на карте…');
+      try {
+        const found = await findSvitloAddress(svitloFlow.address);
+        if (!found) { await ctx.reply('Не нашёл такой адрес в Одессе. Проверь написание и отправь адрес ещё раз.'); return; }
+        svitloFlow.latitude = found.latitude; svitloFlow.longitude = found.longitude; svitloFlow.phase = 'confirm';
+        await ctx.reply(`Нашёл: ${found.displayName}\nЭто нужное место?`);
+        await ctx.replyWithLocation(found.latitude, found.longitude, { reply_markup: { inline_keyboard: [[{ text: '✅ Да, это место', callback_data: 'svitlo:confirm' }, { text: '❌ Нет, ввести адрес заново', callback_data: 'svitlo:retry' }]] } });
+      } catch (error) {
+        console.error('Svitlo geocoding failed:', describeError(error));
+        await ctx.reply('Не удалось найти адрес на карте. Попробуй ещё раз чуть позже.');
+      }
       return;
     }
     if (svitloFlow.phase === 'confirm' && text?.trim() === '❌ Отмена') {
       svitloFlows.delete(String(ctx.from.id)); await ctx.reply('Отменил.', { reply_markup: { remove_keyboard: true } }); return;
-    }
-    if (svitloFlow.phase === 'location' && 'location' in message && message.location) {
-      svitloFlow.latitude = message.location.latitude; svitloFlow.longitude = message.location.longitude; svitloFlow.phase = 'confirm';
-      await ctx.reply(`Проверь адрес и точку на карте: ${svitloFlow.address}. Если карта указывает не туда — отправь другую геолокацию или /svitlo cancel.`, { reply_markup: { remove_keyboard: true }});
-      await ctx.replyWithLocation(svitloFlow.latitude, svitloFlow.longitude, { reply_markup: { inline_keyboard: [[{ text: '✅ Да, это место', callback_data: 'svitlo:confirm' }, { text: '❌ Отмена', callback_data: 'svitlo:cancel' }]] } });
-      return;
     }
     if (svitloFlow.phase === 'group' && text?.trim()) {
       const group = text.trim();
@@ -720,7 +740,7 @@ bot.on('message', async (ctx) => {
       await ctx.reply(`Сохранил ${svitloFlow.address}, группа ДТЕК ${group}.`);
       return;
     }
-    await ctx.reply(svitloFlow.phase === 'address' ? 'Введи адрес текстом.' : svitloFlow.phase === 'location' ? 'Отправь геолокацию кнопкой.' : svitloFlow.phase === 'confirm' ? 'Подтверди точку кнопкой на карте или отмени.' : 'Введи группу ДТЕК, например 1.2.');
+    await ctx.reply(svitloFlow.phase === 'address' ? 'Введи адрес текстом.' : svitloFlow.phase === 'confirm' ? 'Подтверди найденную точку кнопкой под картой или введи /svitlo cancel.' : 'Введи группу ДТЕК, например 1.2.');
     return;
   }
   const photo = 'photo' in message ? message.photo?.at(-1) : undefined;
