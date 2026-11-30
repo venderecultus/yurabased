@@ -67,6 +67,8 @@ create table if not exists public.svitlo_locations (
   address text not null,
   latitude double precision not null check (latitude between -90 and 90),
   longitude double precision not null check (longitude between -180 and 180),
-  dtek_group text not null,
+  dtek_group text,
   created_at timestamptz not null default now()
 );
+
+alter table public.svitlo_locations alter column dtek_group drop not null;

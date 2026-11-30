@@ -276,11 +276,11 @@ bot.callbackQuery(/^svitlo:(confirm|cancel|retry)$/u, async (ctx) => {
   if (!flow || flow.phase !== 'confirm') { await ctx.reply('Сессия добавления истекла. Начни заново: /svitlo add'); return; }
   if (ctx.match[1] === 'cancel') { svitloFlows.delete(key); await ctx.reply('Отменил.'); return; }
   if (ctx.match[1] === 'retry') { flow.phase = 'address'; flow.address = ''; flow.latitude = undefined; flow.longitude = undefined; flow.dtekGroup = undefined; await ctx.reply('Хорошо, напиши адрес ещё раз.'); return; }
-  if (!flow.dtekGroup || flow.latitude === undefined || flow.longitude === undefined) { svitloFlows.delete(key); await ctx.reply('Не удалось определить адрес или группу ДТЕК. Начни заново: /svitlo add'); return; }
+  if (flow.latitude === undefined || flow.longitude === undefined) { svitloFlows.delete(key); await ctx.reply('Сессия добавления устарела. Начни заново: /svitlo add'); return; }
   const { error } = await supabase.from('svitlo_locations').insert({ user_id: key, address: flow.address, latitude: flow.latitude, longitude: flow.longitude, dtek_group: flow.dtekGroup });
   if (error) { await ctx.reply(`Не удалось сохранить точку: ${describeError(error)}`); return; }
   svitloFlows.delete(key);
-  await ctx.reply(`Добавил ${flow.address} · группа ДТЕК ${flow.dtekGroup}.`);
+  await ctx.reply(`Добавил ${flow.address}${flow.dtekGroup ? ` · группа ДТЕК ${flow.dtekGroup}` : ' · группа ДТЕК пока не определена'}.`);
 });
 
 bot.callbackQuery(/^pub:(.+)$/u, async (ctx) => {
@@ -774,14 +774,15 @@ bot.on('message', async (ctx) => {
       try {
         const group = await findDtekGroup(svitloFlow.address);
         if (!group) { await ctx.reply('Координаты адреса нашёл, но не смог однозначно определить группу ДТЕК. Проверь адрес (улица и номер дома) или попробуй позже.'); return; }
-        svitloFlow.dtekGroup = group;
+        svitloFlow.dtekGroup = group ?? undefined;
+        if (!group) await ctx.reply('ДТЕК не нашёл для этого адреса группу в своей базе. Покажу найденное место; если это оно, точку можно сохранить без группы.');
       } catch (error) {
         console.error('Svitlo DTEK lookup failed:', describeError(error));
-        await ctx.reply(`Координаты адреса нашёл, но ДТЕК сейчас не отдал данные о группе (${describeError(error)}). Геометку пока не сохранял; попробуй позже.`);
-        return;
+        svitloFlow.dtekGroup = undefined;
+        await ctx.reply(`Координаты нашёл, но ДТЕК временно недоступен (${describeError(error)}). Группу не буду угадывать — покажу адрес, а точку можно сохранить без неё.`);
       }
       svitloFlow.phase = 'confirm';
-      await ctx.reply(`Нашёл: ${found.displayName}\nГруппа ДТЕК: ${svitloFlow.dtekGroup}\nЭто нужный адрес?`);
+      await ctx.reply(`Нашёл: ${found.displayName}\nГруппа ДТЕК: ${svitloFlow.dtekGroup ?? 'пока неизвестна'}\nЭто нужный адрес?`);
       await ctx.replyWithLocation(found.latitude, found.longitude, { reply_markup: { inline_keyboard: [[{ text: '✅ Да, это место', callback_data: 'svitlo:confirm' }, { text: '❌ Нет, ввести адрес заново', callback_data: 'svitlo:retry' }]] } });
       return;
     }
