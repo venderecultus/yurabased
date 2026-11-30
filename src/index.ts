@@ -42,6 +42,53 @@ let selectedPublishingChannelId: string | undefined;
 type ChatSettings = { aggression: 0 | 30 | 60 | 100; profanity: boolean; stickers: boolean };
 const defaultChatSettings: ChatSettings = { aggression: 60, profanity: true, stickers: true };
 const cleanupCooldowns = new Map<string, number>();
+type SvitloFlow = { address: string; latitude?: number; longitude?: number; phase: 'address' | 'location' | 'confirm' | 'group' };
+const svitloFlows = new Map<string, SvitloFlow>();
+
+async function handleSvitlo(ctx: any, input: string) {
+  if (ctx.chat.type !== 'private' || String(ctx.from.id) !== adminUserId) {
+    await ctx.reply('Команда доступна только администратору в личке.');
+    return true;
+  }
+  const [action, ...args] = input.trim().split(/\s+/u);
+  if (!action) {
+    await ctx.reply('Команды:\n/svitlo add — добавить точку\n/svitlo list — список точек\n/svitlo ping [номер] — проверить\n/svitlo delete <номер> — удалить');
+    return true;
+  }
+  if (action === 'cancel') { svitloFlows.delete(String(ctx.from.id)); await ctx.reply('Отменил добавление точки.'); return true; }
+  try {
+    if (action === 'add') {
+      svitloFlows.set(String(ctx.from.id), { address: '', phase: 'address' });
+      await ctx.reply('Напиши адрес в Одессе (улица и номер дома).');
+    } else if (action === 'list') {
+      const { data, error } = await supabase.from('svitlo_locations').select('id,address,latitude,longitude,dtek_group,created_at').eq('user_id', String(ctx.from.id)).order('id');
+      if (error) throw error;
+      await ctx.reply(data?.length ? data.map((p, i) => `${i + 1}. ${p.address} · группа ${p.dtek_group ?? 'не указана'} · ${p.latitude}, ${p.longitude}`).join('\n') : 'Точек пока нет. Добавь через /svitlo add.');
+    } else if (action === 'delete') {
+      const id = Number(args[0]);
+      if (!Number.isSafeInteger(id) || id < 1) throw new Error('Укажи номер точки из /svitlo list.');
+      const { data, error } = await supabase.from('svitlo_locations').select('id,address').eq('user_id', String(ctx.from.id)).order('id');
+      if (error) throw error;
+      const point = data?.[id - 1];
+      if (!point) throw new Error('Точка не найдена. Посмотри /svitlo list.');
+      const { error: deleteError } = await supabase.from('svitlo_locations').delete().eq('id', point.id);
+      if (deleteError) throw deleteError;
+      await ctx.reply(`Удалил точку: ${point.address}`);
+    } else if (action === 'ping') {
+      const { data, error } = await supabase.from('svitlo_locations').select('id,address,dtek_group').eq('user_id', String(ctx.from.id)).order('id');
+      if (error) throw error;
+      const point = args[0] ? data?.[Number(args[0]) - 1] : data?.[0];
+      if (!point) throw new Error('Точка не найдена. Добавь её через /svitlo add или проверь /svitlo list.');
+      await ctx.reply(`📍 ${point.address}${point.dtek_group ? ` · группа ${point.dtek_group}` : ''}\nАвтоматический запрос статуса ДТЕК ещё не подключён. По графику нельзя достоверно подтвердить, есть ли сейчас свет.`);
+    } else {
+      await ctx.reply('Неизвестная команда. Используй /svitlo для списка команд.');
+    }
+  } catch (error) {
+    console.error('/svitlo failed:', describeError(error));
+    await ctx.reply(`Не получилось выполнить: ${describeError(error)}`);
+  }
+  return true;
+}
 
 async function isTopicBlocked(chatId: string, threadId?: number) {
   if (threadId === undefined) return false;
@@ -163,6 +210,17 @@ async function generatePublishingPost(channelId: string, destinationId: string, 
     await bot.api.sendPhoto(adminUserId, source.photo_file_id!, { caption: `Предпросмотр для ${destinationId}:\n\n${caption}`.slice(0, 1024), reply_markup: { inline_keyboard: [[{ text: 'Опубликовать', callback_data: `pub:publish:${candidate.id}` }, { text: 'Отмена', callback_data: `pub:cancel:${candidate.id}` }]] } });
   }
 }
+
+bot.callbackQuery(/^svitlo:(confirm|cancel)$/u, async (ctx) => {
+  await ctx.answerCallbackQuery();
+  if (String(ctx.from.id) !== adminUserId || ctx.chat?.type !== 'private') return;
+  const key = String(ctx.from.id);
+  const flow = svitloFlows.get(key);
+  if (!flow || flow.phase !== 'confirm') { await ctx.reply('Сессия добавления истекла. Начни заново: /svitlo add'); return; }
+  if (ctx.match[1] === 'cancel') { svitloFlows.delete(key); await ctx.reply('Отменил.'); return; }
+  flow.phase = 'group';
+  await ctx.reply('Подтверждено. Теперь введи группу ДТЕК для этого адреса (например, 1.2).');
+});
 
 bot.callbackQuery(/^pub:(.+)$/u, async (ctx) => {
   await ctx.answerCallbackQuery();
@@ -635,6 +693,36 @@ bot.on('message', async (ctx) => {
   console.log('Message received:', trace);
   const replyOptions = { reply_parameters: { message_id: message.message_id } };
   const text = 'text' in message ? message.text : undefined;
+  const svitloCommand = text?.match(/^\/svitlo(?:@\w+)?(?:\s+([\s\S]*))?$/iu);
+  if (svitloCommand) { await handleSvitlo(ctx, svitloCommand[1] ?? ''); return; }
+  const svitloFlow = svitloFlows.get(String(ctx.from.id));
+  if (svitloFlow && ctx.chat.type === 'private' && String(ctx.from.id) === adminUserId) {
+    if (svitloFlow.phase === 'address' && text?.trim()) {
+      svitloFlow.address = text.trim(); svitloFlow.phase = 'location';
+      await ctx.reply('Теперь отправь геолокацию этого адреса кнопкой Telegram.', { reply_markup: { keyboard: [[{ text: '📍 Отправить геолокацию', request_location: true }]], resize_keyboard: true, one_time_keyboard: true } });
+      return;
+    }
+    if (svitloFlow.phase === 'confirm' && text?.trim() === '❌ Отмена') {
+      svitloFlows.delete(String(ctx.from.id)); await ctx.reply('Отменил.', { reply_markup: { remove_keyboard: true } }); return;
+    }
+    if (svitloFlow.phase === 'location' && 'location' in message && message.location) {
+      svitloFlow.latitude = message.location.latitude; svitloFlow.longitude = message.location.longitude; svitloFlow.phase = 'confirm';
+      await ctx.reply(`Проверь адрес и точку на карте: ${svitloFlow.address}. Если карта указывает не туда — отправь другую геолокацию или /svitlo cancel.`, { reply_markup: { remove_keyboard: true }});
+      await ctx.replyWithLocation(svitloFlow.latitude, svitloFlow.longitude, { reply_markup: { inline_keyboard: [[{ text: '✅ Да, это место', callback_data: 'svitlo:confirm' }, { text: '❌ Отмена', callback_data: 'svitlo:cancel' }]] } });
+      return;
+    }
+    if (svitloFlow.phase === 'group' && text?.trim()) {
+      const group = text.trim();
+      if (!/^\d{1,2}(?:\.\d{1,2})?$/u.test(group)) { await ctx.reply('Не распознал группу. Введи, например, 1.2.'); return; }
+      const { error } = await supabase.from('svitlo_locations').insert({ user_id: String(ctx.from.id), address: svitloFlow.address, latitude: svitloFlow.latitude, longitude: svitloFlow.longitude, dtek_group: group });
+      if (error) { await ctx.reply(`Не удалось сохранить точку: ${describeError(error)}`); return; }
+      svitloFlows.delete(String(ctx.from.id));
+      await ctx.reply(`Сохранил ${svitloFlow.address}, группа ДТЕК ${group}.`);
+      return;
+    }
+    await ctx.reply(svitloFlow.phase === 'address' ? 'Введи адрес текстом.' : svitloFlow.phase === 'location' ? 'Отправь геолокацию кнопкой.' : svitloFlow.phase === 'confirm' ? 'Подтверди точку кнопкой на карте или отмени.' : 'Введи группу ДТЕК, например 1.2.');
+    return;
+  }
   const photo = 'photo' in message ? message.photo?.at(-1) : undefined;
   const voice = 'voice' in message ? message.voice : undefined;
   const mediaFile = photo ?? voice;
