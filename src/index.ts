@@ -58,10 +58,11 @@ async function findDtekGroup(address: string) {
   const csrf = html.match(/<meta\b[^>]*name=["']csrf-token["'][^>]*content=["']([^"']+)["']/iu)?.[1]
     ?? html.match(/<meta\b[^>]*content=["']([^"']+)["'][^>]*name=["']csrf-token["']/iu)?.[1];
   if (!csrf) throw new Error('DTEK не надав токен адресного запиту');
+  const cookies = page.headers.getSetCookie().map((cookie) => cookie.split(';', 1)[0]).join('; ');
   const post = async (fields: Record<string, string>) => {
     const response = await fetch(`${base}/ua/ajax`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8', 'X-CSRF-Token': csrf, 'X-Requested-With': 'XMLHttpRequest', 'Referer': `${base}/ua/shutdowns` },
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8', 'X-CSRF-Token': csrf, 'X-Requested-With': 'XMLHttpRequest', 'Referer': `${base}/ua/shutdowns`, Cookie: cookies },
       body: new URLSearchParams(fields),
       signal: AbortSignal.timeout(12_000),
     });
@@ -83,18 +84,18 @@ async function findDtekGroup(address: string) {
     const reasons = item && typeof item === 'object' ? (item as { sub_type_reason?: unknown }).sub_type_reason : undefined;
     return (Array.isArray(reasons) ? reasons : typeof reasons === 'string' ? [reasons] : []).map(String).map((group) => group.match(/(?:GPV)?(\d+\.\d+)/iu)?.[1]).filter((group): group is string => Boolean(group));
   }))];
-  return groups.length === 1 ? groups[0] : null;
+  return groups.length ? groups.join(', ') : null;
 }
 
 async function findSvitloAddress(address: string) {
-  const query = new URLSearchParams({ q: `${address}, Одеса, Україна`, format: 'jsonv2', limit: '1', countrycodes: 'ua', 'accept-language': 'uk' });
+  const query = new URLSearchParams({ q: `${address}, Одеса, Україна`, format: 'jsonv2', limit: '5', countrycodes: 'ua', 'accept-language': 'uk' });
   const response = await fetch(`https://nominatim.openstreetmap.org/search?${query}`, {
     headers: { 'User-Agent': 'YuraTelegramBot/1.0 (address confirmation)' },
     signal: AbortSignal.timeout(10_000),
   });
   if (!response.ok) throw new Error(`Сервис поиска адреса ответил HTTP ${response.status}.`);
   const results = await response.json() as { lat?: string; lon?: string; display_name?: string }[];
-  const result = results[0];
+  const result = results.find((item) => /Одеса/u.test(item.display_name ?? ''));
   if (!result?.lat || !result.lon) return null;
   const latitude = Number(result.lat), longitude = Number(result.lon);
   if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) return null;
@@ -760,19 +761,28 @@ bot.on('message', async (ctx) => {
     if (svitloFlow.phase === 'address' && text?.trim()) {
       svitloFlow.address = text.trim();
       await ctx.reply('Ищу этот адрес на карте…');
+      let found: Awaited<ReturnType<typeof findSvitloAddress>>;
       try {
-        const found = await findSvitloAddress(svitloFlow.address);
+        found = await findSvitloAddress(svitloFlow.address);
         if (!found) { await ctx.reply('Не нашёл такой адрес в Одессе. Проверь написание и отправь адрес ещё раз.'); return; }
-        svitloFlow.latitude = found.latitude; svitloFlow.longitude = found.longitude;
-        const group = await findDtekGroup(svitloFlow.address);
-        if (!group) { await ctx.reply('Адрес нашёл, но не смог однозначно определить группу ДТЕК по этому адресу. Проверь формат: улица, дом (например, Дерибасовская, 1).'); return; }
-        svitloFlow.dtekGroup = group; svitloFlow.phase = 'confirm';
-        await ctx.reply(`Нашёл: ${found.displayName}\nГруппа ДТЕК: ${group}\nЭто нужный адрес?`);
-        await ctx.replyWithLocation(found.latitude, found.longitude, { reply_markup: { inline_keyboard: [[{ text: '✅ Да, это место', callback_data: 'svitlo:confirm' }, { text: '❌ Нет, ввести адрес заново', callback_data: 'svitlo:retry' }]] } });
       } catch (error) {
-        console.error('Svitlo geocoding failed:', describeError(error));
-        await ctx.reply('Не удалось найти адрес на карте. Попробуй ещё раз чуть позже.');
+        console.error('Svitlo geocoding request failed:', describeError(error));
+        await ctx.reply(`Сервис карты временно недоступен: ${describeError(error)}. Попробуй позже.`);
+        return;
       }
+      svitloFlow.latitude = found.latitude; svitloFlow.longitude = found.longitude;
+      try {
+        const group = await findDtekGroup(svitloFlow.address);
+        if (!group) { await ctx.reply('Координаты адреса нашёл, но не смог однозначно определить группу ДТЕК. Проверь адрес (улица и номер дома) или попробуй позже.'); return; }
+        svitloFlow.dtekGroup = group;
+      } catch (error) {
+        console.error('Svitlo DTEK lookup failed:', describeError(error));
+        await ctx.reply(`Координаты адреса нашёл, но ДТЕК сейчас не отдал данные о группе (${describeError(error)}). Геометку пока не сохранял; попробуй позже.`);
+        return;
+      }
+      svitloFlow.phase = 'confirm';
+      await ctx.reply(`Нашёл: ${found.displayName}\nГруппа ДТЕК: ${svitloFlow.dtekGroup}\nЭто нужный адрес?`);
+      await ctx.replyWithLocation(found.latitude, found.longitude, { reply_markup: { inline_keyboard: [[{ text: '✅ Да, это место', callback_data: 'svitlo:confirm' }, { text: '❌ Нет, ввести адрес заново', callback_data: 'svitlo:retry' }]] } });
       return;
     }
     if (svitloFlow.phase === 'confirm' && text?.trim() === '❌ Отмена') {
