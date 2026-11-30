@@ -42,8 +42,49 @@ let selectedPublishingChannelId: string | undefined;
 type ChatSettings = { aggression: 0 | 30 | 60 | 100; profanity: boolean; stickers: boolean };
 const defaultChatSettings: ChatSettings = { aggression: 60, profanity: true, stickers: true };
 const cleanupCooldowns = new Map<string, number>();
-type SvitloFlow = { address: string; latitude?: number; longitude?: number; phase: 'address' | 'confirm' | 'group' };
+type SvitloFlow = { address: string; latitude?: number; longitude?: number; dtekGroup?: string; phase: 'address' | 'confirm' };
 const svitloFlows = new Map<string, SvitloFlow>();
+
+async function findDtekGroup(address: string) {
+  const match = address.match(/^(.+?)[,\s]+(?:буд(?:инок)?\.?\s*)?([\d]+[\p{L}]?(?:[-/][\d]+[\p{L}]?)?)$/iu);
+  if (!match) return null;
+  const [, streetInput, houseNumber] = match;
+  const city = 'м. Одеса';
+  const base = 'https://www.dtek-oem.com.ua';
+  const page = await fetch(`${base}/ua/shutdowns`, { signal: AbortSignal.timeout(12_000) });
+  if (!page.ok) throw new Error(`DTEK HTTP ${page.status}`);
+  const html = await page.text();
+  if (/incapsula|ddos-guard|_incapsula_resource/iu.test(html)) throw new Error('DTEK тимчасово не надав сторінку адрес');
+  const csrf = html.match(/<meta\b[^>]*name=["']csrf-token["'][^>]*content=["']([^"']+)["']/iu)?.[1]
+    ?? html.match(/<meta\b[^>]*content=["']([^"']+)["'][^>]*name=["']csrf-token["']/iu)?.[1];
+  if (!csrf) throw new Error('DTEK не надав токен адресного запиту');
+  const post = async (fields: Record<string, string>) => {
+    const response = await fetch(`${base}/ua/ajax`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8', 'X-CSRF-Token': csrf, 'X-Requested-With': 'XMLHttpRequest', 'Referer': `${base}/ua/shutdowns` },
+      body: new URLSearchParams(fields),
+      signal: AbortSignal.timeout(12_000),
+    });
+    if (!response.ok) throw new Error(`DTEK AJAX HTTP ${response.status}`);
+    const json = await response.json() as { result?: boolean; streets?: Record<string, string[]>; data?: Record<string, unknown> };
+    if (!json.result) throw new Error('DTEK відхилив адресний запит');
+    return json;
+  };
+  const streetData = await post({ method: 'getStreets' });
+  const streets = streetData.streets?.[city] ?? [];
+  const normalize = (value: string) => value.toLocaleLowerCase('uk').replace(/^(вулиця|вул\.?|проспект|просп\.?|провулок|пров\.?|площа)\s*/iu, '').replace(/[^\p{L}\p{N}]/gu, '');
+  const street = streets.find((item) => normalize(item) === normalize(streetInput));
+  if (!street) return null;
+  const houses = await post({ method: 'getHomeNum', 'data[0][name]': 'city', 'data[0][value]': city, 'data[1][name]': 'street', 'data[1][value]': street, 'data[2][name]': 'house_num', 'data[2][value]': '', 'data[3][name]': 'updateFact', 'data[3][value]': '' });
+  const entry = houses.data?.[houseNumber] ?? Object.entries(houses.data ?? {}).find(([number]) => number.toLocaleLowerCase('uk') === houseNumber.toLocaleLowerCase('uk'))?.[1];
+  if (!entry || typeof entry !== 'object') return null;
+  const entries = Array.isArray(entry) ? entry : [entry];
+  const groups = [...new Set(entries.flatMap((item) => {
+    const reasons = item && typeof item === 'object' ? (item as { sub_type_reason?: unknown }).sub_type_reason : undefined;
+    return (Array.isArray(reasons) ? reasons : typeof reasons === 'string' ? [reasons] : []).map(String).map((group) => group.match(/(?:GPV)?(\d+\.\d+)/iu)?.[1]).filter((group): group is string => Boolean(group));
+  }))];
+  return groups.length === 1 ? groups[0] : null;
+}
 
 async function findSvitloAddress(address: string) {
   const query = new URLSearchParams({ q: `${address}, Одеса, Україна`, format: 'jsonv2', limit: '1', countrycodes: 'ua', 'accept-language': 'uk' });
@@ -233,9 +274,12 @@ bot.callbackQuery(/^svitlo:(confirm|cancel|retry)$/u, async (ctx) => {
   const flow = svitloFlows.get(key);
   if (!flow || flow.phase !== 'confirm') { await ctx.reply('Сессия добавления истекла. Начни заново: /svitlo add'); return; }
   if (ctx.match[1] === 'cancel') { svitloFlows.delete(key); await ctx.reply('Отменил.'); return; }
-  if (ctx.match[1] === 'retry') { flow.phase = 'address'; flow.address = ''; flow.latitude = undefined; flow.longitude = undefined; await ctx.reply('Хорошо, напиши адрес ещё раз.'); return; }
-  flow.phase = 'group';
-  await ctx.reply('Подтверждено. Теперь введи группу ДТЕК для этого адреса (например, 1.2).');
+  if (ctx.match[1] === 'retry') { flow.phase = 'address'; flow.address = ''; flow.latitude = undefined; flow.longitude = undefined; flow.dtekGroup = undefined; await ctx.reply('Хорошо, напиши адрес ещё раз.'); return; }
+  if (!flow.dtekGroup || flow.latitude === undefined || flow.longitude === undefined) { svitloFlows.delete(key); await ctx.reply('Не удалось определить адрес или группу ДТЕК. Начни заново: /svitlo add'); return; }
+  const { error } = await supabase.from('svitlo_locations').insert({ user_id: key, address: flow.address, latitude: flow.latitude, longitude: flow.longitude, dtek_group: flow.dtekGroup });
+  if (error) { await ctx.reply(`Не удалось сохранить точку: ${describeError(error)}`); return; }
+  svitloFlows.delete(key);
+  await ctx.reply(`Добавил ${flow.address} · группа ДТЕК ${flow.dtekGroup}.`);
 });
 
 bot.callbackQuery(/^pub:(.+)$/u, async (ctx) => {
@@ -719,8 +763,11 @@ bot.on('message', async (ctx) => {
       try {
         const found = await findSvitloAddress(svitloFlow.address);
         if (!found) { await ctx.reply('Не нашёл такой адрес в Одессе. Проверь написание и отправь адрес ещё раз.'); return; }
-        svitloFlow.latitude = found.latitude; svitloFlow.longitude = found.longitude; svitloFlow.phase = 'confirm';
-        await ctx.reply(`Нашёл: ${found.displayName}\nЭто нужное место?`);
+        svitloFlow.latitude = found.latitude; svitloFlow.longitude = found.longitude;
+        const group = await findDtekGroup(svitloFlow.address);
+        if (!group) { await ctx.reply('Адрес нашёл, но не смог однозначно определить группу ДТЕК по этому адресу. Проверь формат: улица, дом (например, Дерибасовская, 1).'); return; }
+        svitloFlow.dtekGroup = group; svitloFlow.phase = 'confirm';
+        await ctx.reply(`Нашёл: ${found.displayName}\nГруппа ДТЕК: ${group}\nЭто нужный адрес?`);
         await ctx.replyWithLocation(found.latitude, found.longitude, { reply_markup: { inline_keyboard: [[{ text: '✅ Да, это место', callback_data: 'svitlo:confirm' }, { text: '❌ Нет, ввести адрес заново', callback_data: 'svitlo:retry' }]] } });
       } catch (error) {
         console.error('Svitlo geocoding failed:', describeError(error));
@@ -731,16 +778,7 @@ bot.on('message', async (ctx) => {
     if (svitloFlow.phase === 'confirm' && text?.trim() === '❌ Отмена') {
       svitloFlows.delete(String(ctx.from.id)); await ctx.reply('Отменил.', { reply_markup: { remove_keyboard: true } }); return;
     }
-    if (svitloFlow.phase === 'group' && text?.trim()) {
-      const group = text.trim();
-      if (!/^\d{1,2}(?:\.\d{1,2})?$/u.test(group)) { await ctx.reply('Не распознал группу. Введи, например, 1.2.'); return; }
-      const { error } = await supabase.from('svitlo_locations').insert({ user_id: String(ctx.from.id), address: svitloFlow.address, latitude: svitloFlow.latitude, longitude: svitloFlow.longitude, dtek_group: group });
-      if (error) { await ctx.reply(`Не удалось сохранить точку: ${describeError(error)}`); return; }
-      svitloFlows.delete(String(ctx.from.id));
-      await ctx.reply(`Сохранил ${svitloFlow.address}, группа ДТЕК ${group}.`);
-      return;
-    }
-    await ctx.reply(svitloFlow.phase === 'address' ? 'Введи адрес текстом.' : svitloFlow.phase === 'confirm' ? 'Подтверди найденную точку кнопкой под картой или введи /svitlo cancel.' : 'Введи группу ДТЕК, например 1.2.');
+    await ctx.reply(svitloFlow.phase === 'address' ? 'Введи адрес текстом.' : 'Подтверди найденную точку и группу кнопкой под картой или введи /svitlo cancel.');
     return;
   }
   const photo = 'photo' in message ? message.photo?.at(-1) : undefined;
