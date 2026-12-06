@@ -15,6 +15,14 @@ if (windows) {
 } else {
   await writeFile(command, `#!/bin/sh\ncd ${JSON.stringify(root)}\nexec npm start\n`, 'utf8');
   await chmod(command, 0o755);
+  const { execFileSync } = await import('node:child_process');
+  const username = execFileSync('id', ['-un'], { encoding: 'utf8' }).trim();
+  const serviceFile = join(bin, 'yurabased.service');
+  await writeFile(serviceFile, `[Unit]\nDescription=Yura Telegram bot\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nUser=${username}\nWorkingDirectory=${root}\nEnvironment=HOME=${homedir()}\nExecStart=${process.execPath} ${join(root, 'dist', 'index.js')}\nRestart=always\nRestartSec=5\n\n[Install]\nWantedBy=multi-user.target\n`, 'utf8');
+  execFileSync('sudo', ['install', '-m', '644', serviceFile, '/etc/systemd/system/yurabased.service'], { stdio: 'inherit' });
+  execFileSync('sudo', ['systemctl', 'daemon-reload'], { stdio: 'inherit' });
+  execFileSync('sudo', ['systemctl', 'enable', '--now', 'yurabased.service'], { stdio: 'inherit' });
+  console.log(`Enabled system service for ${username}. Logs: sudo journalctl -u yurabased -f`);
 }
 
 const currentPath = process.env.PATH ?? '';
