@@ -2,15 +2,18 @@ import 'dotenv/config';
 import { readFile } from 'node:fs/promises';
 import OpenAI from 'openai';
 import { Bot } from 'grammy';
+import { Client as DiscordClient, GatewayIntentBits, Partials } from 'discord.js';
 import { createClient } from '@supabase/supabase-js';
 import { collectFacts, collectNewFacts, collectNewPeople } from './memory.js';
 
 const telegramToken = process.env.TELEGRAM_BOT_TOKEN;
+const discordToken = process.env.DISCORD_BOT_TOKEN;
 const googleApiKeys = [process.env.GEMINI_API_KEY, process.env.GEMINI_API_KEY_2, process.env.GEMINI_API_KEY_3]
   .filter((key): key is string => Boolean(key?.trim()));
 const supabaseUrl = process.env.SUPABASE_URL;
 const supabaseServiceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
 const startupChatId = process.env.STARTUP_CHAT_ID;
+const discordStartupChannelId = process.env.DISCORD_STARTUP_CHANNEL_ID;
 const adminUserId = '6015290021';
 
 if (!telegramToken || !googleApiKeys.length || !supabaseUrl || !supabaseServiceRoleKey) {
@@ -18,6 +21,7 @@ if (!telegramToken || !googleApiKeys.length || !supabaseUrl || !supabaseServiceR
 }
 
 const bot = new Bot(telegramToken);
+const discord = discordToken ? new DiscordClient({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent], partials: [Partials.Channel] }) : undefined;
 const supabase = createClient(supabaseUrl, supabaseServiceRoleKey);
 const messagesPerSummary = 200;
 const personalityFiles = ['identity.md', 'style.md', 'vocabulary.md', 'mindset.md', 'preferences.md', 'guardrails.md'];
@@ -1170,7 +1174,7 @@ bot.on('message', async (ctx) => {
     console.error('Reply pipeline failed at/after last logged stage:', trace);
     console.log('Failed reply timings (ms):', { ...timings, total: Math.round(performance.now() - requestStarted) });
     console.error('Message handling failed:', describeError(error));
-    if (startupChatId) {
+    if (startupChatId || (discord && discordStartupChannelId)) {
       let chatName = chatId;
       try {
         const failedChat = await bot.api.getChat(ctx.chat.id);
@@ -1182,12 +1186,20 @@ bot.on('message', async (ctx) => {
       } catch (lookupError) {
         console.error('Failed to get failed chat name:', { chat_id: chatId, error: describeError(lookupError) });
       }
-      await bot.api.sendMessage(startupChatId, `не смог ответить, глянь логи. Чат: ${chatName} (${chatId})`)
-        .catch((notifyError) => console.error('Failed to notify startup chat about reply failure:', {
+      const notice = `не смог ответить, глянь логи. Чат: ${chatName} (${chatId})`;
+      if (chatId.startsWith('discord:') && discord && discordStartupChannelId) {
+        const channel = await discord.channels.fetch(discordStartupChannelId).catch((notifyError) => {
+          console.error('Failed to find Discord startup channel:', describeError(notifyError));
+          return null;
+        });
+        if (channel?.isTextBased() && 'send' in channel) await channel.send(notice).catch((notifyError) => console.error('Failed to notify Discord startup channel:', describeError(notifyError)));
+      } else if (!chatId.startsWith('discord:') && startupChatId) {
+        await bot.api.sendMessage(startupChatId, notice).catch((notifyError) => console.error('Failed to notify Telegram startup chat:', {
           chat_id: startupChatId,
           failed_chat_id: chatId,
           error: describeError(notifyError),
         }));
+      }
     }
   }
 
@@ -1243,6 +1255,55 @@ bot.on('message_reaction_count', async (ctx) => {
     console.error('Pill reaction count handler failed:', error);
   }
 });
+
+discord?.on('messageCreate', async (message) => {
+  if (message.author.bot || message.webhookId) return;
+  console.log('Discord message received:', { guild_id: message.guildId, channel_id: message.channelId, author_id: message.author.id, has_content: Boolean(message.content) });
+  const chatId = `discord:${message.channelId}`;
+  const userId = `discord:${message.author.id}`;
+  const authorName = message.member?.displayName ?? message.author.username;
+  const content = message.content.trim();
+  if (!content) return;
+  const yuraMentioned = discord?.user && message.mentions.has(discord.user);
+  const yuraRepliedTo = discord?.user && message.reference?.messageId
+    ? (await message.channel.messages.fetch(message.reference.messageId).catch(() => null))?.author.id === discord.user.id
+    : false;
+  const addressed = message.guildId === null || Boolean(yuraMentioned || yuraRepliedTo) || /(^|[^\p{L}\p{N}_])(?:юри[йя]|юр(?:а+|е|у|ой|ьем)?|хуюра|юрадаун|yura)(?=$|[^\p{L}\p{N}_])/iu.test(content);
+  try {
+    await saveUserMessage(chatId, userId, authorName, content);
+    if (!addressed) return;
+    await message.channel.sendTyping().catch(() => undefined);
+    const [{ data: summary }, recentContext, { data: person }] = await Promise.all([
+      supabase.from('chat_summaries').select('summary').eq('chat_id', chatId).maybeSingle(),
+      getRecentContext(chatId, Number.MAX_SAFE_INTEGER),
+      supabase.from('people').select('id').eq('chat_id', chatId).eq('user_id', userId).maybeSingle(),
+    ]);
+    const { data: facts } = person ? await supabase.from('person_facts').select('fact').eq('chat_id', chatId).eq('person_id', person.id).limit(5) : { data: [] };
+    const result = await createCompletion({ model: aiModel, messages: [
+      { role: 'system', content: `${systemPrompt}\n\nRecent context:\n${recentContext || '(empty)'}\n\nLong-term summary:\n${summary?.summary ?? '(empty)'}\n\nKnown facts about this user:\n${(facts ?? []).map(({ fact }) => fact).join('\n') || '(none)'}` },
+      { role: 'user', content: `${authorName}: ${content}` },
+    ], max_tokens: 180 });
+    const answer = result.choices[0]?.message.content?.trim();
+    if (!answer) return;
+    const sent = await message.reply(answer);
+    const { error } = await supabase.from('messages').insert({ chat_id: chatId, user_id: `discord:${discord!.user!.id}`, author_name: 'Yura', role: 'assistant', content: answer });
+    if (error) console.error('Discord history save failed:', error);
+    else { void refreshRecentContext(chatId).catch((e) => console.error('Recent context update failed:', e)); void refreshMemory(chatId).catch((e) => console.error('Background memory update failed:', e)); }
+  } catch (error) { console.error('Discord message handling failed:', describeError(error)); }
+});
+
+discord?.on('error', (error) => console.error('Discord client error:', describeError(error)));
+discord?.on('shardError', (error) => console.error('Discord gateway error:', describeError(error)));
+if (discord && discordToken) await discord.login(discordToken);
+if (discord && discordStartupChannelId) {
+  try {
+    const channel = await discord.channels.fetch(discordStartupChannelId);
+    if (channel?.isTextBased() && 'send' in channel) await channel.send('здарова.)');
+    else console.error('Discord startup channel is not a text channel or is not visible to the bot:', discordStartupChannelId);
+  } catch (error) { console.error('Failed to send Discord startup greeting; check DISCORD_STARTUP_CHANNEL_ID and channel access:', describeError(error)); }
+} else if (discord && !discordStartupChannelId) {
+  console.log('Set DISCORD_STARTUP_CHANNEL_ID to send Discord startup greeting and error reports.');
+}
 
 bot.catch((error) => console.error('Telegram update failed:', {
   chat_id: error.ctx.chat?.id,

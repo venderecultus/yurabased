@@ -12,6 +12,7 @@
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.117.2",
+    "discord.js": "^14.29.0",
     "dotenv": "^16.4.7",
     "grammy": "^1.35.0",
     "openai": "^4.85.4"
